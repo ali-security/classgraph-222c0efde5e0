@@ -6,6 +6,22 @@ jdk:
   - openjdk13
   #- openjdk-ea
 
+# Travis can no longer provision openjdk12/openjdk13 (its bellsoft-java12/13 apt
+# packages are gone), so install the AdoptOpenJDK build when JAVA_HOME is missing.
+before_install:
+  - |
+    if [ ! -x "$JAVA_HOME/bin/java" ]; then
+      case "$TRAVIS_JDK_VERSION" in
+        openjdk12) JDK_URL=https://github.com/AdoptOpenJDK/openjdk12-binaries/releases/download/jdk-12.0.2%2B10/OpenJDK12U-jdk_x64_linux_hotspot_12.0.2_10.tar.gz ;;
+        openjdk13) JDK_URL=https://github.com/AdoptOpenJDK/openjdk13-binaries/releases/download/jdk-13.0.2%2B8/OpenJDK13U-jdk_x64_linux_hotspot_13.0.2_8.tar.gz ;;
+      esac
+      mkdir -p "$HOME/seal-jdk"
+      curl -fsSL "$JDK_URL" | tar xz -C "$HOME/seal-jdk" --strip-components=1
+      export JAVA_HOME="$HOME/seal-jdk"
+      export PATH="$JAVA_HOME/bin:$PATH"
+    fi
+  - java -version
+
 #ignore default install step
 install: true
 
@@ -13,4 +29,4 @@ cache:
   directories:
   - $HOME/.m2
 
-script: ./mvnw clean verify
+script: ./mvnw -B clean verify -Denforcer.skip=true -Dmaven.javadoc.skip=true

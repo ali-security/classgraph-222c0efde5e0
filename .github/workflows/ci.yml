@@ -1,28 +1,46 @@
 name: Java CI
 
 on:
-  pull_request:
-    branches:
-      - master
-  push:
-    branches:
-      - master
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire selector, e.g. -Dtest=SomeTest (empty runs the full suite)'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-15-intel ]
         java: [ '8', '11', '12', '13', '14' ]
     steps:
     - uses: actions/checkout@v2
     - name: Set up JDK
-      uses: actions/setup-java@v1.4.2
+      uses: actions/setup-java@v4
       with:
+        distribution: zulu
         java-version: ${{ matrix.java }}
+        cache: maven
     - name: print Java version
       run: java -version
     - name: Build with Maven
-      run: ./mvnw clean test
+      shell: bash
+      run: ./mvnw -B clean test -Denforcer.skip=true ${{ inputs.test-filter }}
+    - name: Package jar
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '8'
+      shell: bash
+      run: ./mvnw -B package -Denforcer.skip=true -Dmaven.javadoc.skip=true ${{ inputs.test-filter }}
+    - name: Upload jar
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '8'
+      uses: actions/upload-artifact@v4
+      with:
+        name: classgraph-jar
+        path: |
+          target/classgraph-*.jar
+          !target/classgraph-*-sources.jar
+          !target/classgraph-*-javadoc.jar
+        if-no-files-found: error

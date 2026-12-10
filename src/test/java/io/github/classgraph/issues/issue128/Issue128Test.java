@@ -50,7 +50,7 @@ public class Issue128Test {
 
     /** The jar URL. */
     private static final String JAR_URL = SITE + //
-            "/classgraph/latest/src/test/resources/nested-jars-level1.zip";
+            "/classgraph/classgraph-4.8.90/src/test/resources/nested-jars-level1.zip";
 
     /** The nested jar URL. */
     private static final String NESTED_JAR_URL = //
