@@ -31,6 +31,7 @@ package nonapi.io.github.classgraph.fastzipfilereader;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap.SimpleEntry;
@@ -46,6 +47,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.classgraph.ClassGraphException;
 import nonapi.io.github.classgraph.fileslice.ArraySlice;
+import nonapi.io.github.classgraph.fileslice.Slice;
 import nonapi.io.github.classgraph.fileslice.reader.RandomAccessReader;
 import nonapi.io.github.classgraph.utils.CollectionUtils;
 import nonapi.io.github.classgraph.utils.FileUtils;
@@ -284,8 +286,24 @@ public class LogicalZipFile extends ZipFileSlice {
      */
     private void parseManifest(final FastZipEntry manifestZipEntry, final LogNode log)
             throws IOException, InterruptedException {
-        // Load contents of manifest entry as a byte array
-        final byte[] manifest = manifestZipEntry.getSlice().load();
+        // Load contents of manifest entry as a byte array, capping deflated manifests at the larger of the
+        // configured entry decompression limit and 2 MiB so a small custom limit does not prevent opening normal
+        // jars while still rejecting oversized manifest zip bombs.
+        final Slice manifestSlice = manifestZipEntry.getSlice();
+        final byte[] manifest;
+        if (manifestSlice.isDeflatedZipEntry) {
+            final long configuredLimit = physicalZipFile.nestedJarHandler != null
+                    && physicalZipFile.nestedJarHandler.scanSpec != null
+                            ? physicalZipFile.nestedJarHandler.scanSpec.maxEntryDecompressionSize
+                            : NestedJarHandler.DEFAULT_MAX_ENTRY_DECOMPRESSION_SIZE;
+            final long maxManifestSize = Math.max(configuredLimit, 2L * 1024 * 1024);
+            try (InputStream manifestInputStream = manifestSlice.open(maxManifestSize)) {
+                manifest = NestedJarHandler.readAllBytesAsArray(manifestInputStream,
+                        manifestSlice.inflatedLengthHint, maxManifestSize);
+            }
+        } else {
+            manifest = manifestSlice.load();
+        }
 
         // Find field keys (separated by newlines)
         for (int i = 0; i < manifest.length;) {

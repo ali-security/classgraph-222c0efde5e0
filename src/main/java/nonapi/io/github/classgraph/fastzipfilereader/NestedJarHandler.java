@@ -120,7 +120,7 @@ public class NestedJarHandler {
                 }
 
                 // Read the InputStream for the child zip entry to a RAM buffer, or spill to disk if it's too large 
-                final PhysicalZipFile physicalZipFile = new PhysicalZipFile(childZipEntry.getSlice().open(),
+                final PhysicalZipFile physicalZipFile = new PhysicalZipFile(childZipEntry.getSlice().openUnbounded(),
                         childZipEntry.uncompressedSize >= 0L
                                 && childZipEntry.uncompressedSize <= FileUtils.MAX_BUFFER_SIZE
                                         ? (int) childZipEntry.uncompressedSize
@@ -629,6 +629,24 @@ public class NestedJarHandler {
         }
     }
 
+    /** The default maximum decompressed size of a single compressed archive entry (64 MiB). */
+    public static final long DEFAULT_MAX_ENTRY_DECOMPRESSION_SIZE = 64L * 1024 * 1024;
+
+    /**
+     * Build the {@link IOException} thrown when a deflated stream exceeds its maximum decompression size.
+     *
+     * @param entryName
+     *            the zip entry name, or null if none.
+     * @param maxInflatedBytes
+     *            the configured maximum decompressed size in bytes.
+     * @return the {@link IOException}.
+     */
+    static IOException maxEntryDecompressionSizeExceeded(final String entryName, final long maxInflatedBytes) {
+        return new IOException((entryName == null ? "Deflated stream" : "Zip entry " + entryName)
+                + " decompresses to more than " + maxInflatedBytes
+                + " bytes (configure via ClassGraph#setMaxEntryDecompressionSize(long))");
+    }
+
     /**
      * Wrap an {@link InputStream} with an {@link InflaterInputStream}, recycling the {@link Inflater} instance.
      *
@@ -639,26 +657,61 @@ public class NestedJarHandler {
      *             Signals that an I/O exception has occurred.
      */
     public InputStream openInflaterInputStream(final InputStream rawInputStream) throws IOException {
+        return openInflaterInputStream(rawInputStream,
+                scanSpec != null ? scanSpec.maxEntryDecompressionSize : DEFAULT_MAX_ENTRY_DECOMPRESSION_SIZE,
+                /* entryName = */ null);
+    }
+
+    /**
+     * Wrap an {@link InputStream} with an {@link InflaterInputStream}, recycling the {@link Inflater} instance and
+     * enforcing a maximum number of inflated bytes.
+     *
+     * @param rawInputStream
+     *            the raw input stream
+     * @param maxInflatedBytes
+     *            the maximum number of inflated bytes that may be read from the returned stream, or
+     *            {@link Long#MAX_VALUE} for no limit.
+     * @param entryName
+     *            the zip entry name for error messages, or null if none.
+     * @return the inflater input stream
+     * @throws IllegalArgumentException
+     *             if {@code maxInflatedBytes} is not positive.
+     * @throws IOException
+     *             Signals that an I/O exception has occurred.
+     */
+    public InputStream openInflaterInputStream(final InputStream rawInputStream, final long maxInflatedBytes,
+            final String entryName) throws IOException {
+        if (maxInflatedBytes <= 0L) {
+            throw new IllegalArgumentException("maxInflatedBytes must be positive, but was " + maxInflatedBytes);
+        }
         return new InputStream() {
             // Gen Inflater instance with nowrap set to true (needed by zip entries)
             private final RecyclableInflater recyclableInflater = inflaterRecycler.acquire();
             private final Inflater inflater = recyclableInflater.getInflater();
             private final AtomicBoolean closed = new AtomicBoolean();
             private final byte[] buf = new byte[INFLATE_BUF_SIZE];
+            /** Scratch buffer for single-byte read() and past-limit probe. */
+            private final byte[] singleByteBuf = new byte[1];
+            /** Total number of inflated bytes delivered so far. */
+            private long totalInflatedBytes;
+            /** True once the stream attempted to inflate past {@code maxInflatedBytes}. */
+            private boolean limitExceeded;
             private static final int INFLATE_BUF_SIZE = 8192;
 
             @Override
             public int read() throws IOException {
                 if (closed.get()) {
                     throw new IOException("Already closed");
+                } else if (limitExceeded) {
+                    throw maxEntryDecompressionSizeExceeded(entryName, maxInflatedBytes);
                 } else if (inflater.finished()) {
                     return -1;
                 }
-                final int numDeflatedBytesRead = read(buf, 0, 1);
+                final int numDeflatedBytesRead = read(singleByteBuf, 0, 1);
                 if (numDeflatedBytesRead < 0) {
                     return -1;
                 } else {
-                    return buf[0] & 0xff;
+                    return singleByteBuf[0] & 0xff;
                 }
             }
 
@@ -670,13 +723,32 @@ public class NestedJarHandler {
                     throw new IllegalArgumentException("len cannot be negative");
                 } else if (len == 0) {
                     return 0;
+                } else if (limitExceeded) {
+                    throw maxEntryDecompressionSizeExceeded(entryName, maxInflatedBytes);
                 }
                 try {
                     // Keep fetching data from rawInputStream until buffer is full or inflater has finished
                     int totInflatedBytes = 0;
                     while (!inflater.finished() && totInflatedBytes < len) {
-                        final int numInflatedBytes = inflater.inflate(outBuf, off + totInflatedBytes,
-                                len - totInflatedBytes);
+                        final boolean probingPastLimit;
+                        final int numInflatedBytes;
+                        if (maxInflatedBytes < Long.MAX_VALUE) {
+                            final long remainingBudget = maxInflatedBytes - totalInflatedBytes;
+                            if (remainingBudget == 0L) {
+                                // Already inflated maxInflatedBytes bytes; probe for one more byte to tell whether
+                                // the deflate stream ends at the limit or exceeds it
+                                probingPastLimit = true;
+                                numInflatedBytes = inflater.inflate(singleByteBuf, 0, 1);
+                            } else {
+                                probingPastLimit = false;
+                                final int maxToInflate = (int) Math.min(len - totInflatedBytes, remainingBudget);
+                                numInflatedBytes = inflater.inflate(outBuf, off + totInflatedBytes, maxToInflate);
+                            }
+                        } else {
+                            probingPastLimit = false;
+                            numInflatedBytes = inflater.inflate(outBuf, off + totInflatedBytes,
+                                    len - totInflatedBytes);
+                        }
                         if (numInflatedBytes == 0) {
                             if (inflater.needsDictionary()) {
                                 // Should not happen for jarfiles
@@ -695,8 +767,14 @@ public class NestedJarHandler {
                                     inflater.setInput(buf, 0, numRawBytesRead);
                                 }
                             }
+                        } else if (probingPastLimit) {
+                            limitExceeded = true;
+                            throw maxEntryDecompressionSizeExceeded(entryName, maxInflatedBytes);
                         } else {
                             totInflatedBytes += numInflatedBytes;
+                            if (maxInflatedBytes < Long.MAX_VALUE) {
+                                totalInflatedBytes += numInflatedBytes;
+                            }
                         }
                     }
                     if (totInflatedBytes == 0) {
@@ -719,13 +797,17 @@ public class NestedJarHandler {
                     throw new IllegalArgumentException("numToSkip cannot be negative");
                 } else if (numToSkip == 0) {
                     return 0;
+                } else if (limitExceeded) {
+                    throw maxEntryDecompressionSizeExceeded(entryName, maxInflatedBytes);
                 } else if (inflater.finished()) {
                     return -1;
                 }
+                // Inflate skipped bytes into a scratch buffer, not into buf, which holds the pending deflated input
+                final byte[] skipBuf = new byte[INFLATE_BUF_SIZE];
                 long totBytesSkipped = 0L;
                 for (;;) {
-                    final int readLen = (int) Math.min(numToSkip - totBytesSkipped, buf.length);
-                    final int numBytesRead = read(buf, 0, readLen);
+                    final int readLen = (int) Math.min(numToSkip - totBytesSkipped, skipBuf.length);
+                    final int numBytesRead = read(skipBuf, 0, readLen);
                     if (numBytesRead > 0) {
                         totBytesSkipped -= numBytesRead;
                     } else {
@@ -912,16 +994,40 @@ public class NestedJarHandler {
      */
     public static byte[] readAllBytesAsArray(final InputStream inputStream, final long uncompressedLengthHint)
             throws IOException {
-        if (uncompressedLengthHint > FileUtils.MAX_BUFFER_SIZE) {
-            throw new IOException("InputStream is too large to read");
+        return readAllBytesAsArray(inputStream, uncompressedLengthHint, FileUtils.MAX_BUFFER_SIZE);
+    }
+
+    /**
+     * Read all the bytes in an {@link InputStream}, capping buffer allocation and output length at
+     * {@code maxLength}.
+     *
+     * @param inputStream
+     *            The {@link InputStream}.
+     * @param uncompressedLengthHint
+     *            The length of the data once inflated from the {@link InputStream}, if known, otherwise -1L.
+     * @param maxLength
+     *            The maximum number of bytes to read into the returned array (capped at
+     *            {@link FileUtils#MAX_BUFFER_SIZE}).
+     * @return The contents of the {@link InputStream} as a byte array.
+     * @throws IllegalArgumentException
+     *             if {@code maxLength} is not positive.
+     * @throws IOException
+     *             If the contents could not be read or exceed {@code maxLength}.
+     */
+    public static byte[] readAllBytesAsArray(final InputStream inputStream, final long uncompressedLengthHint,
+            final long maxLength) throws IOException {
+        if (maxLength <= 0L) {
+            throw new IllegalArgumentException("maxLength must be positive, but was " + maxLength);
         }
+        final int maxArraySize = (int) Math.min(maxLength, FileUtils.MAX_BUFFER_SIZE);
         try (InputStream inptStream = inputStream) {
+            final int maxInitialBufferSize = Math.min(MAX_INITIAL_BUFFER_SIZE, maxArraySize);
             final int bufferSize = uncompressedLengthHint < 1L
-                    // If fileSizeHint is zero or unknown, use default buffer size 
-                    ? DEFAULT_BUFFER_SIZE
+                    // If fileSizeHint is zero or unknown, use default buffer size
+                    ? Math.min(DEFAULT_BUFFER_SIZE, maxArraySize)
                     // fileSizeHint is just a hint -- limit the max allocated buffer size, so that invalid ZipEntry
                     // lengths do not become a memory allocation attack vector
-                    : Math.min((int) uncompressedLengthHint, MAX_INITIAL_BUFFER_SIZE);
+                    : (int) Math.min(uncompressedLengthHint, maxInitialBufferSize);
             byte[] buf = new byte[bufferSize];
             int totBytesRead = 0;
             for (int bytesRead;;) {
@@ -945,10 +1051,10 @@ public class NestedJarHandler {
 
                 // Haven't reached end of stream yet. Need to grow the buffer (double its size), and append
                 // the extra byte that was just read.
-                if (buf.length == FileUtils.MAX_BUFFER_SIZE) {
+                if (buf.length == maxArraySize) {
                     throw new IOException("InputStream too large to read into array");
                 }
-                buf = Arrays.copyOf(buf, (int) Math.min(buf.length * 2L, FileUtils.MAX_BUFFER_SIZE));
+                buf = Arrays.copyOf(buf, (int) Math.min(buf.length * 2L, maxArraySize));
                 buf[totBytesRead++] = (byte) extraByte;
             }
             // Return buffer and number of bytes read

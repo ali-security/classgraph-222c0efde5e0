@@ -30,7 +30,6 @@ package nonapi.io.github.classgraph.fileslice;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
@@ -228,12 +227,7 @@ public class FileSlice extends Slice {
     public byte[] load() throws IOException {
         if (isDeflatedZipEntry) {
             // Inflate into RAM if deflated
-            if (inflatedLengthHint > FileUtils.MAX_BUFFER_SIZE) {
-                throw new IOException("Uncompressed size is larger than 2GB");
-            }
-            try (InputStream inputStream = open()) {
-                return NestedJarHandler.readAllBytesAsArray(inputStream, inflatedLengthHint);
-            }
+            return loadDeflated(defaultMaxInflatedBytes());
         } else {
             // Copy from either RandomAccessFile or MappedByteBuffer to byte array
             if (sliceLength > FileUtils.MAX_BUFFER_SIZE) {
@@ -261,10 +255,7 @@ public class FileSlice extends Slice {
     public ByteBuffer read() throws IOException {
         if (isDeflatedZipEntry) {
             // Inflate to RAM if deflated (unfortunately there is no lazy-loading ByteBuffer that will
-            // decompress partial streams on demand, so we have to decompress the whole zip entry) 
-            if (inflatedLengthHint > FileUtils.MAX_BUFFER_SIZE) {
-                throw new IOException("Uncompressed size is larger than 2GB");
-            }
+            // decompress partial streams on demand, so we have to decompress the whole zip entry)
             return ByteBuffer.wrap(load());
         } else if (backingByteBuffer == null) {
             // Copy from RandomAccessFile to byte array, then wrap in a ByteBuffer

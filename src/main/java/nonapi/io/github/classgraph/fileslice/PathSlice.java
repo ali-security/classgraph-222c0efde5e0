@@ -30,7 +30,6 @@ package nonapi.io.github.classgraph.fileslice;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
@@ -185,12 +184,7 @@ public class PathSlice extends Slice implements Closeable {
     public byte[] load() throws IOException {
         if (isDeflatedZipEntry) {
             // Inflate into RAM if deflated
-            if (inflatedLengthHint > FileUtils.MAX_BUFFER_SIZE) {
-                throw new IOException("Uncompressed size is larger than 2GB");
-            }
-            try (InputStream inputStream = open()) {
-                return NestedJarHandler.readAllBytesAsArray(inputStream, inflatedLengthHint);
-            }
+            return loadDeflated(defaultMaxInflatedBytes());
         } else {
             // Copy from FileChannel to byte array
             if (sliceLength > FileUtils.MAX_BUFFER_SIZE) {
@@ -218,10 +212,7 @@ public class PathSlice extends Slice implements Closeable {
     public ByteBuffer read() throws IOException {
         if (isDeflatedZipEntry) {
             // Inflate to RAM if deflated (unfortunately there is no lazy-loading ByteBuffer that will
-            // decompress partial streams on demand, so we have to decompress the whole zip entry) 
-            if (inflatedLengthHint > FileUtils.MAX_BUFFER_SIZE) {
-                throw new IOException("Uncompressed size is larger than 2GB");
-            }
+            // decompress partial streams on demand, so we have to decompress the whole zip entry)
             return ByteBuffer.wrap(load());
         }
         // Copy from FileChannel to byte array, then wrap in a ByteBuffer

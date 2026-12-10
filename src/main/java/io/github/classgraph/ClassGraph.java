@@ -1364,6 +1364,30 @@ public class ClassGraph {
     }
 
     /**
+     * Set the maximum decompressed size (in bytes) of a single compressed jar entry. Reading or loading a deflated
+     * entry that decompresses to more than this limit throws {@link java.io.IOException}.
+     *
+     * <p>
+     * Applies to compressed entries read from jarfiles and zipfiles (including entries inside nested jarfiles).
+     * Does not apply to uncompressed (stored) entries or to nested jarfiles opened as archives. Default: 64 MiB;
+     * pass {@link Long#MAX_VALUE} to disable the limit.
+     *
+     * @param maxEntryDecompressionSize
+     *            The maximum number of decompressed bytes per compressed jar entry.
+     * @return this (for method chaining).
+     * @throws IllegalArgumentException
+     *             if {@code maxEntryDecompressionSize} is not positive.
+     */
+    public ClassGraph setMaxEntryDecompressionSize(final long maxEntryDecompressionSize) {
+        if (maxEntryDecompressionSize <= 0L) {
+            throw new IllegalArgumentException(
+                    "maxEntryDecompressionSize must be positive, but was " + maxEntryDecompressionSize);
+        }
+        scanSpec.maxEntryDecompressionSize = maxEntryDecompressionSize;
+        return this;
+    }
+
+    /**
      * If true, use a {@link MappedByteBuffer} rather than the {@link FileChannel} API to open files, which may be
      * faster for large classpaths consisting of many large jarfiles, but uses up virtual memory space.
      * 
